@@ -1,18 +1,29 @@
 # Trendbox Product Matching
 
-**Production-style catalogue linking for Turkish retail SKUs.** Unmatched product names are resolved against a barcoded reference index through a cascaded matcher (Stage 0 → TF-IDF → embeddings), confidence-based triage, and a Streamlit operator workflow.
+Trendbox links Turkish retail product names to barcodes. It looks for spelling matches first, retrieves candidates with character-level TF-IDF, then reranks them with multilingual MiniLM embeddings. A Streamlit dashboard lets operators inspect uncertain matches, record decisions, and audit pack-size conflicts.
 
-Built for a mixed catalogue of **100,585 rows** where duplicate spellings, missing barcodes, and embedding near-duplicates make naive fuzzy matching unsafe at scale.
+The repository includes a **100,585-row catalogue** and a local FastAPI service. The documented retrieval benchmark reached **79.2% Recall@3** on 500 held-out spelling variants. [See the evaluation setup and results](#results).
 
-![Python](https://img.shields.io/badge/python-3.10%2B-blue)
-![License](https://img.shields.io/badge/license-MIT-green)
-![CI](https://img.shields.io/badge/CI-GitHub%20Actions-blue)
-![Stack](https://img.shields.io/badge/stack-FastAPI%20%7C%20Streamlit%20%7C%20FAISS-lightgrey)
+**[Watch the dashboard demo (MP4)](docs/media/trendbox-dashboard-demo.mp4)** · **[Run it locally](#quick-start)** · **[Explore the API](#api)**
+
+## Dashboard walkthrough
+
+The recording uses a 4,227-row sample from the included catalogue. The batch triaged 418 unique unmatched products and opened a queue with 148 pending decisions. The demo follows one decision from the review screen to the updated queue.
+
+| Time | Screen | What to look for |
+|------|--------|------------------|
+| 0:00 | **Home** | Catalogue size, pending decisions, and API health. |
+| 0:04 | **Review** | Compare the source product with ranked barcode suggestions, then record a rejection and advance the queue. |
+| 0:14 | **Analytics** | Match outcomes and throughput from the current database. |
+| 0:21 | **Quality** | Pack-size verdicts and a side-by-side audit of verified pairs. |
+| 0:31 | **Pipeline** | Catalogue and index counts, plus the last batch breakdown. |
 
 ---
 
 ## Table of contents
 
+- [Dashboard walkthrough](#dashboard-walkthrough)
+- [Quick start](#quick-start)
 - [Overview](#overview)
 - [Architecture](#architecture)
   - [Runtime system](#runtime-system)
@@ -21,7 +32,6 @@ Built for a mixed catalogue of **100,585 rows** where duplicate spellings, missi
   - [Human review loop](#human-review-loop)
 - [Design decisions](#design-decisions)
 - [Results](#results)
-- [Quick start](#quick-start)
 - [Operations](#operations)
 - [API](#api)
 - [Project layout](#project-layout)
@@ -101,8 +111,8 @@ flowchart TD
   TF --> EM["Stage 2: Embedding rerank\ntop 3 (FAISS + MiniLM)"]
   EM --> C
   C --> T{"Triage band"}
-  T -->|"> 0.90"| A["Auto-approved"]
-  T -->|"0.60 – 0.90"| R["Pending review"]
+  T -->|"≥ 0.90"| A["Auto-approved"]
+  T -->|"0.60 to < 0.90"| R["Pending review"]
   T -->|"< 0.60"| X["Auto-rejected"]
   R --> UI["Operator UI"]
 ```
@@ -178,11 +188,12 @@ confidence = 0.40×TF-IDF + 0.40×embedding + 0.20×fuzzy
            − weight mismatch penalty (−0.15)
 ```
 
-**Triage rules** (applied in order before standard thresholds):
+**Triage rules** (applied in order):
 
 1. Exact normalized name match → `auto_approve`
-2. Brand match + confidence 0.45–0.60 → `review` (not auto-reject)
-3. Standard: > 0.90 approve · 0.60–0.90 review · < 0.60 reject
+2. Confirmed pack-size conflict → review by default, or reject under the configured [quality policy](#match-quality)
+3. Brand matches with confidence from 0.45 up to 0.60 → review
+4. Standard confidence bands → approve at 0.90 or above, review from 0.60 up to 0.90, reject below 0.60
 
 Fresh produce (`product_kind = fresh`) skips false brand-mismatch penalties. Thresholds are justified by held-out evaluation — see [Results](#results).
 
@@ -203,15 +214,15 @@ All retrieval artifacts live in one directory (default `data/matcher_index/`):
 
 ## Design decisions
 
-1. **Cascaded resolver, not ML-only.** ~2,773 unmatched rows share an exact normalised name with a barcoded row; Stage 0 resolves thousands deterministically before any model call.
+1. **Resolve easy matches first.** About 2,773 unmatched rows share an exact normalised name with a barcoded row. Stage 0 handles spelling matches before the retrieval model runs.
 
-2. **Two-stage retrieve-then-rerank.** Embedding-only search over 58k references is slow and recall@1 underperforms TF-IDF on spelling variants (0.55 vs 0.69 on held-out queries). TF-IDF retrieves 50 candidates in milliseconds; embeddings rerank the shortlist.
+2. **Retrieve and rerank.** Character-level TF-IDF retrieves up to 50 candidate spellings. MiniLM embeddings add a semantic similarity score before the matcher returns up to three suggestions.
 
 3. **Full alias index, canonical DB.** All 58,434 barcoded spellings are indexed for search; SQLite stores one canonical row per barcode. Dropping duplicate barcodes on load would discard 23k+ useful retrieval aliases.
 
 4. **Product-level triage.** Status is set from rank-1 confidence only. Alternatives are stored as `alternative` (pending) or `superseded` (auto-resolved) — a product is never simultaneously approved and pending.
 
-5. **Human-in-the-loop for the medium band.** Auto-approve/reject handles ~75% of volume; operators focus on ambiguous matches where embeddings and TF-IDF disagree.
+5. **Review ambiguous matches.** Operators can inspect why a candidate was ranked, compare pack sizes, and approve a suggestion or reject the set.
 
 6. **Single cache directory.** One `data/matcher_index/` tree avoids drift between build-time and API load paths.
 
@@ -226,9 +237,13 @@ Metrics from `scripts/evaluate.py` (held-out same-barcode alternate spellings) a
 | Approach | Recall@1 | Recall@3 |
 |----------|---------:|---------:|
 | TF-IDF only | ~0.60 | ~0.79 |
-| **Two-stage (production)** | **0.608** | **0.792** |
+| **Two-stage matcher** | **0.608** | **0.792** |
 
-### Batch triage (full unmatched set)
+Recall@3 measures whether the correct barcode appears in the first three suggestions. These held-out queries are alternate spellings from known barcode groups.
+
+### Recorded full-catalogue batch
+
+Stage 0 describes how rows were resolved. It can overlap the approval, review, and rejection counts.
 
 | Outcome | Count |
 |---------|------:|
@@ -242,13 +257,14 @@ Metrics from `scripts/evaluate.py` (held-out same-barcode alternate spellings) a
 
 ## Quick start
 
-**Requires Python 3.10+** and ~2 GB disk for the embedding model (first run downloads `paraphrase-multilingual-MiniLM-L12-v2`).
+The walkthrough was recorded with Python **3.12**. The first run needs an internet connection to download `paraphrase-multilingual-MiniLM-L12-v2` and takes longer while it builds the indexes and runs the batch.
 
 ```bash
 git clone https://github.com/Nabilhassan12345/trendbox-product-matching.git
 cd trendbox-product-matching
-pip install -r requirements.txt
-pip install -e ".[dev]"
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
 python pipeline.py
 ```
 
@@ -258,7 +274,9 @@ python pipeline.py
 | API docs (Swagger) | http://localhost:8000/docs |
 | Health check | http://localhost:8000/health |
 
-First run: loads `data/mix_products.csv`, builds or restores indexes, batch-matches all unmatched products, starts API and UI. Subsequent runs reuse cached indexes and DB unless you pass `--rebuild`.
+Open **Review** after startup to see pending matches. Inspect the ranked suggestions and select a decision. **Analytics** reflects the stored outcomes, and **Quality** shows pack-size checks on the top-ranked matches.
+
+Trendbox runs on your machine. It stores generated indexes in `data/matcher_index/` and matches and operator decisions in `data/matching.db`.
 
 ---
 
@@ -276,7 +294,9 @@ First run: loads `data/mix_products.csv`, builds or restores indexes, batch-matc
 | API only | `uvicorn api.main:app --port 8000` |
 | UI only | `streamlit run ui/app.py` |
 
-Copy `.env.example` → `.env` to override paths and ports. After changing reference data or blocking rules, run `python pipeline.py --rebuild`.
+Copy `.env.example` to `.env` to override paths and ports. This stack is intended for local use.
+
+Use `python pipeline.py --skip-batch` to reopen the app with existing decisions. A fresh batch, including **Run now** in the dashboard, replaces existing match records and decisions. Back up the SQLite file before rebuilding a catalogue you have already reviewed.
 
 ---
 
@@ -316,7 +336,7 @@ src/
 api/                        # FastAPI + Pydantic schemas
 ui/
   app.py                    # Streamlit home
-  pages/                    # Review · Analytics · Pipeline
+  pages/                    # Review · Analytics · Pipeline · Quality
   utils/                    # theme · layout · components · charts
 scripts/                    # evaluate · profile_data · run_batch · audit_size_quality
 tests/                      # pytest suites + run_all_tests.py
@@ -333,7 +353,8 @@ data/
 ## Testing & CI
 
 ```bash
-pytest tests/                    # unit + API integration (17 tests)
+python -m pip install "pytest==8.4.2"
+python -m pytest tests/          # unit + API integration
 python tests/run_all_tests.py    # file checks + imports + data smoke + pytest
 ```
 
@@ -398,6 +419,7 @@ Expect **zero** rank-1 rows with `size_conflict` + `auto_approved` after guardra
 |----------|-------------|
 | [`docs/DATA_PIPELINE.md`](docs/DATA_PIPELINE.md) | Ingestion cascade, alias index design, catalogue profile metrics |
 | [`docs/CALISMA_RAPORU.md`](docs/CALISMA_RAPORU.md) | Turkish project report (problem, approach, results) |
+| [`docs/MATCH_QUALITY_DEMO.md`](docs/MATCH_QUALITY_DEMO.md) | Pack-size audit and operator walkthrough |
 | [`notebooks/`](notebooks/) | Exploration and experiment notebooks |
 
 ---
